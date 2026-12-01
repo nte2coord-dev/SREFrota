@@ -11,7 +11,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 
-type FieldDef = { key: string; label: string; type?: "text" | "number" | "bool"; required?: boolean };
+type FieldDef = { key: string; label: string; type?: "text" | "number" | "bool"; required?: boolean; max?: number };
 type Row = { id: string } & Record<string, string | number | boolean>;
 
 export function RegistryPanel({ resource, title, fields, singular }: {
@@ -95,7 +95,7 @@ export function RegistryPanel({ resource, title, fields, singular }: {
               ) : (
                 <div key={f.key} className="space-y-1.5">
                   <Label htmlFor={`f-${f.key}`}>{f.label}{f.required && " *"}</Label>
-                  <Input id={`f-${f.key}`} type={f.type === "number" ? "number" : "text"} min={f.type === "number" ? 2 : undefined}
+                  <Input id={`f-${f.key}`} type={f.type === "number" ? "number" : "text"} min={f.type === "number" ? 2 : undefined} max={f.max}
                     required={f.required} value={String(edit.data[f.key] ?? "")}
                     onChange={(e) => setEdit({ ...edit, data: { ...edit.data, [f.key]: f.type === "number" ? Number(e.target.value) : e.target.value } })}
                     data-testid={`admin-${resource}-field-${f.key}`} />

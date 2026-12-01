@@ -3,8 +3,10 @@ import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Check, FileText, MoreHorizontal, X } from "lucide-react";
-import { apiDelete, apiGet, apiPatch } from "@/lib/api";
-import type { Driver, TripAdmin, TripDecision, TripStatus, Vehicle } from "@/lib/types";
+import { apiDelete, apiGet, apiPatch, apiPost } from "@/lib/api";
+import type { Driver, TripAdmin, TripDecision, TripDetailsUpdate, TripStatus, Vehicle } from "@/lib/types";
+import { Input } from "@/components/ui/input";
+import { Checkbox } from "@/components/ui/checkbox";
 import { errMsg, fmtDate } from "@/lib/format";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
@@ -14,12 +16,15 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { StatusBadge } from "@/components/StatusBadge";
 import { cn } from "@/lib/utils";
+import { BrazilianDateInput, BrazilianTimeInput } from "@/components/BrazilianDateTimeInputs";
+import { sectorGuideType } from "@/lib/sector";
 
 const FILTERS: { value: TripStatus | "todas"; label: string }[] = [
   { value: "pendente", label: "Pendentes" },
   { value: "deferida", label: "Deferidas" },
   { value: "indeferida", label: "Indeferidas" },
   { value: "concluida", label: "Concluídas" },
+  { value: "cancelada", label: "Canceladas" },
   { value: "todas", label: "Todas" },
 ];
 
@@ -31,6 +36,7 @@ export function TripsPanel({ trips }: { trips: TripAdmin[] }) {
   const [vehicleId, setVehicleId] = useState("");
   const [driverId, setDriverId] = useState("");
   const [obs, setObs] = useState("");
+  const [edit, setEdit] = useState<TripDetailsUpdate | null>(null);
 
   const vehicles = useQuery({ queryKey: ["admin", "vehicles"], queryFn: () => apiGet<Vehicle[]>("/admin/vehicles") });
   const drivers = useQuery({ queryKey: ["admin", "drivers"], queryFn: () => apiGet<Driver[]>("/admin/drivers") });
@@ -53,6 +59,20 @@ export function TripsPanel({ trips }: { trips: TripAdmin[] }) {
     onSuccess: (t) => { invalidate(); toast.success(`Solicitação ${t.protocolo} marcada como ${t.status}`); },
     onError: (e) => toast.error(errMsg(e)),
   });
+  const saveDetails = useMutation({
+    mutationFn: ({ id, body }: { id: string; body: TripDetailsUpdate }) => apiPatch<TripAdmin>(`/admin/trips/${id}/detalhes`, body),
+    onSuccess: (t) => { invalidate(); setDetail(t); toast.success(`Viagem ${t.protocolo} atualizada${t.status === "deferida" ? " — guia reenviada ao motorista" : ""}`); },
+    onError: (e) => toast.error(errMsg(e)),
+  });
+  const resend = useMutation({
+    mutationFn: (id: string) => apiPost<{ ok: boolean }>(`/admin/trips/${id}/guia/enviar`, {}),
+    onSuccess: () => toast.success("Guia do motorista enviada por e-mail"),
+    onError: (e) => toast.error(errMsg(e)),
+  });
+  const openDetail = (t: TripAdmin) => {
+    setDetail(t);
+    setEdit({ data_saida: t.data_saida, hora_saida: t.hora_saida, hora_retorno: t.hora_retorno, motorista_aguarda: t.motorista_aguarda, admin_obs: t.admin_obs });
+  };
   const remove = useMutation({
     mutationFn: (id: string) => apiDelete(`/admin/trips/${id}`),
     onSuccess: () => { invalidate(); toast.success("Solicitação excluída"); },
@@ -90,7 +110,7 @@ export function TripsPanel({ trips }: { trips: TripAdmin[] }) {
         <ul className="divide-y divide-slate-100">
           {list.map((t) => (
             <li key={t.id} className="grid gap-3 p-4 transition-colors duration-150 hover:bg-slate-50/70 md:grid-cols-[1fr_auto] md:items-center" data-testid={`admin-trip-row-${t.protocolo}`}>
-              <button className="min-w-0 text-left" onClick={() => setDetail(t)} data-testid={`admin-trip-detail-btn-${t.protocolo}`}>
+              <button className="min-w-0 text-left" onClick={() => openDetail(t)} data-testid={`admin-trip-detail-btn-${t.protocolo}`}>
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-mono text-xs text-slate-500">{t.protocolo}</span>
                   <StatusBadge value={t.tipo} />
@@ -104,7 +124,7 @@ export function TripsPanel({ trips }: { trips: TripAdmin[] }) {
                   {fmtDate(t.data_saida)} {t.hora_saida}–{t.hora_retorno} · {t.destinos.map((d) => `${d.local} (${d.municipio})`).join(" → ")}
                 </p>
                 {t.vehicle && (
-                  <p className="text-sm text-slate-500">{t.vehicle.modelo} {t.vehicle.placa} · {t.driver?.nome} · vagas livres: <b>{t.vagas_disponiveis ?? 0}</b></p>
+                  <p className="text-sm text-slate-500">{t.vehicle.modelo} {t.vehicle.placa} · {t.driver?.nome ?? t.condutor_nome} · vagas livres: <b>{t.vagas_disponiveis ?? 0}</b></p>
                 )}
               </button>
               <div className="flex items-center gap-2">
@@ -129,6 +149,8 @@ export function TripsPanel({ trips }: { trips: TripAdmin[] }) {
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end">
                     {t.status === "deferida" && <DropdownMenuItem onClick={() => open(t, "deferir")} data-testid={`admin-trip-reassign-${t.protocolo}`}>Alterar veículo/motorista</DropdownMenuItem>}
+                    {sectorGuideType(t.setor) && <DropdownMenuItem onClick={() => window.open(`/guia-setor/${t.protocolo}?email=${encodeURIComponent(t.solicitante_email)}`, "_blank")} data-testid={`admin-trip-${sectorGuideType(t.setor) === "nte" ? "nte" : sectorGuideType(t.setor) === "pcontas" ? "pcontas" : "setor"}-guide-${t.protocolo}`}>Abrir guia de visita</DropdownMenuItem>}
+                    {t.status === "deferida" && <DropdownMenuItem onClick={() => resend.mutate(t.id)} data-testid={`admin-trip-resend-guide-${t.protocolo}`}>{t.motorista_necessario ? "Enviar guia por e-mail ao motorista" : "Enviar guia por e-mail ao solicitante"}</DropdownMenuItem>}
                     {t.status === "deferida" && <DropdownMenuItem onClick={() => setStatus.mutate({ id: t.id, status: "concluida" })} data-testid={`admin-trip-conclude-${t.protocolo}`}>Marcar como concluída</DropdownMenuItem>}
                     {t.status === "deferida" && <DropdownMenuItem onClick={() => setStatus.mutate({ id: t.id, status: "cancelada" })} data-testid={`admin-trip-cancel-${t.protocolo}`}>Cancelar viagem</DropdownMenuItem>}
                     {t.status !== "pendente" && t.status !== "deferida" && <DropdownMenuItem onClick={() => open(t, "deferir")} data-testid={`admin-trip-reopen-${t.protocolo}`}>Deferir</DropdownMenuItem>}
@@ -172,19 +194,25 @@ export function TripsPanel({ trips }: { trips: TripAdmin[] }) {
                       </SelectContent>
                     </Select>
                   </div>
-                  <div className="space-y-1.5">
-                    <Label>Motorista *</Label>
-                    <Select value={driverId} onValueChange={(v: string) => setDriverId(v)}>
-                      <SelectTrigger className="w-full" data-testid="admin-decision-driver-select">
-                        <SelectValue>{(v) => (v && dMap[v as string] ? dMap[v as string].nome : <span className="text-slate-400">Selecione o motorista</span>)}</SelectValue>
-                      </SelectTrigger>
-                      <SelectContent>
-                        {(drivers.data ?? []).filter((d) => d.ativo).map((d) => (
-                          <SelectItem key={d.id} value={d.id} data-testid={`admin-decision-driver-option-${d.id}`}>{d.nome}</SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
+                  {target.trip.motorista_necessario ? (
+                    <div className="space-y-1.5">
+                      <Label>Motorista *</Label>
+                      <Select value={driverId} onValueChange={(v: string) => setDriverId(v)}>
+                        <SelectTrigger className="w-full" data-testid="admin-decision-driver-select">
+                          <SelectValue>{(v) => (v && dMap[v as string] ? dMap[v as string].nome : <span className="text-slate-400">Selecione o motorista</span>)}</SelectValue>
+                        </SelectTrigger>
+                        <SelectContent>
+                          {(drivers.data ?? []).filter((d) => d.ativo).map((d) => (
+                            <SelectItem key={d.id} value={d.id} data-testid={`admin-decision-driver-option-${d.id}`}>{d.nome}</SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  ) : (
+                    <p className="rounded-lg bg-blue-50 p-3 text-sm text-blue-900" data-testid="admin-decision-external-driver">
+                      Condutor credenciado informado pelo solicitante: <b>{target.trip.condutor_nome}</b>. O deferimento não exige selecionar motorista da frota.
+                    </p>
+                  )}
                 </>
               )}
               <div className="space-y-1.5">
@@ -212,24 +240,74 @@ export function TripsPanel({ trips }: { trips: TripAdmin[] }) {
                 <DialogDescription>{detail.solicitante_nome} · {detail.solicitante_email} · {detail.diretoria}</DialogDescription>
               </DialogHeader>
               <dl className="grid grid-cols-2 gap-x-6 gap-y-2">
+                <dt className="text-slate-500">Setor</dt><dd data-testid="admin-detail-setor">{detail.setor || "—"}</dd>
+                <dt className="text-slate-500">Celular / Ramal</dt><dd data-testid="admin-detail-contato">{detail.solicitante_celular || "—"} / {detail.ramal || "—"}</dd>
                 <dt className="text-slate-500">Tipo</dt><dd>{detail.tipo}</dd>
                 <dt className="text-slate-500">Data do serviço externo</dt><dd>{fmtDate(detail.data_servico)}</dd>
                 <dt className="text-slate-500">Saída da SRE</dt><dd>{fmtDate(detail.data_saida)} às {detail.hora_saida}</dd>
                 <dt className="text-slate-500">Retorno à SRE</dt><dd>{detail.hora_retorno}</dd>
                 <dt className="text-slate-500">Roteiro</dt><dd>{detail.roteiro}</dd>
                 <dt className="text-slate-500">Motorista aguarda no local</dt><dd>{detail.motorista_aguarda ? "Sim" : "Não"}</dd>
+                <dt className="text-slate-500">É necessário motorista?</dt><dd>{detail.motorista_necessario ? "Sim" : "Não"}</dd>
+                {!detail.motorista_necessario && <><dt className="text-slate-500">Condutor credenciado</dt><dd>{detail.condutor_nome}</dd></>}
+                {detail.servidor_local_embarque && <><dt className="text-slate-500">Servidor/local de encontro</dt><dd>{detail.servidor_local_embarque}</dd></>}
                 <dt className="text-slate-500">Passageiros</dt><dd>{detail.passageiros}</dd>
               </dl>
+              {detail.servidores.length > 0 && (
+                <div data-testid="admin-detail-servidores">
+                  <p className="font-medium text-slate-900">Servidores acompanhantes ({detail.servidores.length})</p>
+                  <ul className="mt-1 divide-y divide-slate-100 rounded-lg border border-slate-200">
+                    {detail.servidores.map((servidor, index) => (
+                      <li key={`${servidor.email}-${index}`} className="p-2 text-sm" data-testid={`admin-detail-servidor-${index + 1}`}>
+                        <b>{servidor.nome}</b> · {servidor.celular} · {servidor.email} · Setor: {servidor.setor}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
               <div>
                 <p className="font-medium text-slate-900">Destinos</p>
                 <ol className="mt-1 space-y-1">
                   {detail.destinos.map((d, i) => (
-                    <li key={i}><b>{String(i + 1).padStart(2, "0")}</b> — {d.municipio} · {d.local} · {d.endereco}</li>
+                    <li key={i}><b>{String(i + 1).padStart(2, "0")}</b> — {d.municipio} · {d.local} · {d.endereco}{d.email ? ` · ${d.email}` : ""}</li>
                   ))}
                 </ol>
               </div>
               <div><p className="font-medium text-slate-900">Objetivo</p><p className="text-slate-700">{detail.objetivo}</p></div>
+              {detail.observacoes && <div data-testid="admin-detail-observacoes"><p className="font-medium text-slate-900">Observações do solicitante</p><p className="whitespace-pre-wrap text-slate-700">{detail.observacoes}</p></div>}
               {detail.admin_obs && <div><p className="font-medium text-slate-900">Observação da administração</p><p>{detail.admin_obs}</p></div>}
+              <div data-testid="admin-detail-caronas">
+                <p className="font-medium text-slate-900">Caronas nesta viagem ({detail.caronas.length})</p>
+                {detail.caronas.length === 0 ? <p className="text-slate-500">Nenhum pedido de carona.</p> : (
+                  <ul className="mt-1 divide-y divide-slate-100 rounded-lg border border-slate-200">
+                    {detail.caronas.map((c) => (
+                      <li key={c.id} className="flex flex-wrap items-center justify-between gap-2 p-2" data-testid={`admin-detail-carona-${c.protocolo}`}>
+                        <span><span className="font-mono text-xs text-slate-500">{c.protocolo}</span> · <b>{c.nome}</b> · {c.celular || "—"} · {c.email}{c.diretoria ? ` · ${c.diretoria}` : ""}{c.setor ? ` · Setor: ${c.setor}` : ""}</span>
+                        <StatusBadge value={c.status} />
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+              {(detail.status === "deferida" || detail.status === "pendente") && (
+                <form className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3" data-testid="admin-edit-trip-form"
+                  onSubmit={(e) => { e.preventDefault(); if (edit) saveDetails.mutate({ id: detail.id, body: edit }); }}>
+                  <p className="font-medium text-slate-900">Alterar dados da viagem {detail.status === "deferida" && <span className="font-normal text-slate-500">(a guia será reenviada ao motorista)</span>}</p>
+                  {edit && (
+                    <div className="grid gap-2 sm:grid-cols-3">
+                      <BrazilianDateInput required aria-label="Data de saída DD/MM/AAAA" value={edit.data_saida} onChange={(v) => setEdit({ ...edit, data_saida: v })} data-testid="admin-edit-data-saida" />
+                      <BrazilianTimeInput required aria-label="Hora de saída HH:MM" value={edit.hora_saida} onChange={(v) => setEdit({ ...edit, hora_saida: v })} data-testid="admin-edit-hora-saida" />
+                      <BrazilianTimeInput required aria-label="Hora de retorno HH:MM" value={edit.hora_retorno} onChange={(v) => setEdit({ ...edit, hora_retorno: v })} data-testid="admin-edit-hora-retorno" />
+                      <Input className="sm:col-span-2" placeholder="Observação" value={edit.admin_obs} onChange={(e) => setEdit({ ...edit, admin_obs: e.target.value })} data-testid="admin-edit-obs" />
+                      <label className="flex items-center gap-2 text-sm">
+                        <Checkbox checked={edit.motorista_aguarda} onCheckedChange={(c) => setEdit({ ...edit, motorista_aguarda: !!c })} data-testid="admin-edit-aguarda" />
+                        Motorista aguarda
+                      </label>
+                    </div>
+                  )}
+                  <Button type="submit" size="sm" disabled={saveDetails.isPending} data-testid="admin-edit-save-btn">Salvar alterações</Button>
+                </form>
+              )}
             </div>
           )}
         </DialogContent>

@@ -1,58 +1,59 @@
 # SRE Frota
 
-Sistema de **solicitação de saídas, caronas e gestão da frota** da Superintendência Regional de Ensino
-(SRE Metropolitana A). Recriação fiel do sistema originalmente feito no Emergent, agora independente de plataforma.
+Sistema de solicitação de saídas, caronas e gestão da frota da SRE Metropolitana A.
 
 ## Funcionalidades
 
-**Portal público** (sem login)
-- *Nova solicitação*: solicitante, serviço externo (datas/horários/roteiro), até 3 destinos e objetivo; tipo Rotina ou Emergencial. Gera protocolo `SRE-AAAA-0001`.
-- *Caronas disponíveis*: viagens deferidas com vagas livres; pedido de carona gera protocolo `CAR-AAAA-0001`.
-- *Acompanhar pedido*: consulta por protocolo ou e-mail (status, veículo, motorista e retorno da administração).
+- Portal público para solicitar veículos, pedir caronas e acompanhar solicitações por protocolo ou e-mail.
+- Área administrativa para analisar solicitações, alocar veículos e motoristas e gerenciar cadastros.
+- Portal do motorista para consultar viagens atribuídas e acessar guias.
+- Guias de viagem e de setor, notificações por e-mail e controle de capacidade da frota.
+- Pedidos de carona sem observações são reservados automaticamente quando há vaga; pedidos com observações aguardam análise administrativa.
 
-**Área administrativa** (`/admin`, senha)
-- Solicitações: deferir (escolhendo veículo e motorista), indeferir, reatribuir, concluir, cancelar, excluir.
-- Caronas: deferir/indeferir pedidos, com histórico.
-- Cadastros: veículos, motoristas e diretorias.
-- **Guia do motorista** imprimível/PDF (`/guia/:id`).
-- Notificações por e-mail ao solicitante (via SMTP opcional).
+## Tecnologias
 
-**Regra de vagas:** vagas totais = lugares do veículo − 1 (motorista); vagas livres = totais − passageiros da viagem − caronas deferidas.
+- Frontend: React, TypeScript, Vite e Tailwind CSS.
+- Backend: FastAPI, Pydantic e MongoDB (Motor).
 
-## Rodar em desenvolvimento
+## Desenvolvimento local
 
-```bash
-# back-end (porta 8001)
+Configure `backend/.env` com as variáveis necessárias, usando [.env.example](.env.example) como referência. Não publique valores reais de ambiente.
+
+```powershell
+# Backend (porta 8001)
 cd backend
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-ADMIN_PASSWORD=admin123 uvicorn app.main:app --reload --port 8001
+python -m pip install -r requirements.txt
+python -m uvicorn server:app --host 0.0.0.0 --port 8001 --reload
 
-# front-end (porta 3000, com proxy /api -> 8001)
+# Frontend (em outro terminal, porta 3000)
 cd frontend
 npm install
 npm run dev
 ```
 
-## Produção (um único serviço)
+O Vite encaminha as chamadas `/api` ao backend local. MongoDB deve estar disponível conforme `MONGO_URL` e `DB_NAME`.
 
-```bash
-docker build -t sre-frota .
-docker run -p 8001:8001 -v frota-data:/data \
-  -e ADMIN_PASSWORD='sua-senha' -e SECRET_KEY='chave-longa-aleatoria' \
-  -e COOKIE_SECURE=true sre-frota
+## Variáveis de ambiente
+
+As variáveis do backend são carregadas de `backend/.env`:
+
+- `MONGO_URL`, `DB_NAME`: conexão e banco MongoDB.
+- `ADMIN_PASSWORD`, `JWT_SECRET`: acesso à área administrativa e assinatura da sessão.
+- `CORS_ORIGINS`: origens permitidas para a API.
+- `ADMIN_EMAIL`, `EMERGENT_EMAIL_KEY`, `EMAIL_FROM_NAME`, `EMAIL_REPLY_TO`: notificações por e-mail.
+- `WEBHOOK_CRON_SECRET`: autenticação opcional do endpoint de alertas agendados.
+- `APP_TZ`: fuso horário do sistema (padrão `America/Sao_Paulo`).
+
+## Validação
+
+```powershell
+cd frontend
+npm run build
+
+cd ..\backend
+python -m pytest -q
 ```
 
-O FastAPI serve a API em `/api` e o front-end compilado. Variáveis em `.env.example`.
+## Docker
 
-## Testes
-
-```bash
-cd backend && python -m pytest -q
-cd frontend && npm run typecheck
-```
-
-## Estrutura
-
-- `frontend/` — React 19 + Vite + Tailwind 4 + componentes shadcn (Base UI) + TanStack Query.
-- `backend/` — FastAPI + SQLite (sem dependências externas de banco). Diretorias iniciais são criadas na primeira execução.
+O `Dockerfile` constrói a API. Configure as variáveis de ambiente e conecte o contêiner a uma instância MongoDB. O frontend é construído e servido separadamente.
