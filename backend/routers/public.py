@@ -12,9 +12,9 @@ from lib.auth import COOKIE, is_admin, make_token
 from lib.dates import today_iso
 from lib.db import db
 from lib.fleet import (can_cancel, cancel_deadline, cancel_trip_caronas, clean, destino_label, next_protocol,
-                       notify_cancelled, notify_carona_decision, notify_carona_received,
+                       create_carona_atomically, notify_cancelled, notify_carona_decision, notify_carona_received,
                        notify_trip_cancelled_to_riders, notify_trip_received, seats_left,
-                       send_departure_alerts, send_driver_guide, reserve_unobserved_caronas)
+                       send_departure_alerts, send_driver_guide, transition_trip_atomically)
 from lib.fleet import has_sector_guide, send_sector_guide
 from models.fleet import (CancelIn, CancelResult, Carona, CaronaIn, CronAck, Diretoria, DriverGuide, Escola,
                           GuideCarona, LoginIn, Me, RideOffer, TrackCarona, TrackResult, TrackTrip, Trip, TripCreate)
@@ -213,29 +213,20 @@ async def request_ride(body: CaronaIn, bg: BackgroundTasks):
         raise HTTPException(status_code=422, detail="Informe o setor do solicitante")
     body.setor = body.setor.strip()
     body.motivo = body.motivo.strip()
-    trip = await db.trips.find_one({"id": body.trip_id, "status": {"$in": ["pendente", "deferida"]}}, {"_id": 0})
-    if not trip:
-        raise HTTPException(status_code=404, detail="Viagem não encontrada ou indisponível")
-    available = trip["status"] == "deferida" and (await seats_left(trip) or 0) > 0
-    if trip["status"] == "deferida" and not available:
-        raise HTTPException(status_code=409, detail="Não há vagas disponíveis nesta viagem")
-    dup = await db.caronas.find_one({"trip_id": body.trip_id, "email": body.email.lower(),
-                                     "status": {"$in": ["pendente", "deferida"]}})
-    if dup:
-        raise HTTPException(status_code=409, detail="Você já possui um pedido de carona para esta viagem")
     data = body.model_dump()
     data["email"] = data["email"].lower()
-    auto_reserved = available and not body.motivo
-    carona = Carona(
-        **data,
-        protocolo=await next_protocol("CAR"),
-        status="deferida" if auto_reserved else "pendente",
-        decided_at=datetime.now(timezone.utc) if auto_reserved else None,
-    )
-    doc = carona.model_dump()
-    await db.caronas.insert_one(doc)
+    carona = Carona(**data, protocolo=await next_protocol("CAR"))
+    status, doc, trip = await create_carona_atomically(carona.model_dump())
+    if status == "trip_unavailable":
+        raise HTTPException(status_code=404, detail="Viagem não encontrada ou indisponível")
+    if status == "duplicate":
+        raise HTTPException(status_code=409, detail="Você já possui um pedido de carona para esta viagem")
+    if status == "no_seats":
+        raise HTTPException(status_code=409, detail="Não há vagas disponíveis nesta viagem")
+
     bg.add_task(notify_carona_received, clean(doc), trip)
-    if auto_reserved:
+    carona = Carona(**doc)
+    if carona.status == "deferida":
         bg.add_task(notify_carona_decision, clean(doc), trip)
         bg.add_task(send_driver_guide, trip["id"], "Guia atualizada: nova carona reservada", False)
         bg.add_task(send_sector_guide, trip["id"], "Carona reservada automaticamente")
@@ -312,9 +303,13 @@ async def cancel_request(body: CancelIn, bg: BackgroundTasks):
         raise HTTPException(status_code=409, detail=f"Esta solicitação já está {t['status']}")
     if not can_cancel(t):
         raise HTTPException(status_code=409, detail=deadline_msg)
-    await db.trips.update_one({"id": t["id"]}, {"$set": {"status": "cancelada"}})
-    bg.add_task(notify_cancelled, "Viagem", p, t["solicitante_nome"], t)
-    bg.add_task(notify_trip_cancelled_to_riders, t, await cancel_trip_caronas(t))
+    result, updated_trip = await transition_trip_atomically(t["id"], "cancelada")
+    if result == "missing_trip":
+        raise HTTPException(status_code=404, detail="Viagem não encontrada")
+    if result == "invalid_transition" or not updated_trip:
+        raise HTTPException(status_code=409, detail=f"Esta solicitação já está {t['status']}")
+    bg.add_task(notify_cancelled, "Viagem", p, t["solicitante_nome"], updated_trip)
+    bg.add_task(notify_trip_cancelled_to_riders, updated_trip, await cancel_trip_caronas(updated_trip))
     return CancelResult(protocolo=p, tipo="viagem", status="cancelada")
 
 

@@ -2,48 +2,41 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from fastapi import BackgroundTasks
+from fastapi import BackgroundTasks, HTTPException
 
 import routers.admin as admin
 from models.fleet import TripDecision
 
 
 @pytest.mark.asyncio
-async def test_admin_can_defer_trip_without_assigning_fleet_driver(monkeypatch):
+async def test_admin_requires_driver_even_with_named_external_conductor(monkeypatch):
     trip = {
         "id": "trip-without-fleet-driver",
         "status": "pendente",
         "motorista_necessario": False,
+        "condutor_nome": "Condutor credenciado",
         "passageiros": 4,
     }
-    updates = {}
-
     class Trips:
         async def find_one(self, _query, _projection):
             return trip
-
-        async def update_one(self, _query, update):
-            updates.update(update["$set"])
-            return SimpleNamespace(modified_count=1)
 
     class Vehicles:
         async def find_one(self, _query, _projection):
             return {"id": "vehicle-1", "vagas": 5}
 
-    class Drivers:
-        async def find_one(self, *_args, **_kwargs):
-            raise AssertionError("A fleet driver must not be queried for this request")
-
-    monkeypatch.setattr(admin, "db", SimpleNamespace(trips=Trips(), vehicles=Vehicles(), drivers=Drivers()))
-    monkeypatch.setattr(admin, "_trip_admin", AsyncMock(return_value=trip))
-
-    result = await admin.decide_trip(
-        "trip-without-fleet-driver",
-        TripDecision(acao="deferir", vehicle_id="vehicle-1"),
-        BackgroundTasks(),
+    monkeypatch.setattr(admin, "db", SimpleNamespace(trips=Trips(), vehicles=Vehicles()))
+    atomic_decision = AsyncMock(
+        return_value=("updated", trip)
     )
+    monkeypatch.setattr(admin, "update_trip_decision_atomically", atomic_decision)
 
-    assert result is trip
-    assert updates["status"] == "deferida"
-    assert updates["vehicle_id"] == "vehicle-1"
-    assert updates["driver_id"] is None
+    with pytest.raises(HTTPException) as error:
+        await admin.decide_trip(
+            "trip-without-fleet-driver",
+            TripDecision(acao="deferir", vehicle_id="vehicle-1"),
+            BackgroundTasks(),
+        )
+
+    assert error.value.status_code == 400
+    assert not atomic_decision.await_count

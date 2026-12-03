@@ -188,7 +188,7 @@ class TripDetailsUpdate(BaseModel):
 
 
 class TripStatusUpdate(BaseModel):
-    status: Literal["concluida", "cancelada", "deferida"]
+    status: Literal["concluida", "cancelada"]
 
 
 # ---------- Caronas ----------

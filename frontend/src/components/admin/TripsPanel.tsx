@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Check, FileText, MoreHorizontal, X } from "lucide-react";
 import { apiDelete, apiGet, apiPatch, apiPost } from "@/lib/api";
-import type { Driver, TripAdmin, TripDecision, TripDetailsUpdate, TripStatus, Vehicle } from "@/lib/types";
+import type { DirectTripStatus, Driver, TripAdmin, TripDecision, TripDetailsUpdate, TripStatus, Vehicle } from "@/lib/types";
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
 import { errMsg, fmtDate } from "@/lib/format";
@@ -55,7 +55,7 @@ export function TripsPanel({ trips }: { trips: TripAdmin[] }) {
     onError: (e) => toast.error(errMsg(e)),
   });
   const setStatus = useMutation({
-    mutationFn: ({ id, status }: { id: string; status: TripStatus }) => apiPatch<TripAdmin>(`/admin/trips/${id}/status`, { status }),
+    mutationFn: ({ id, status }: { id: string; status: DirectTripStatus }) => apiPatch<TripAdmin>(`/admin/trips/${id}/status`, { status }),
     onSuccess: (t) => { invalidate(); toast.success(`Solicitação ${t.protocolo} marcada como ${t.status}`); },
     onError: (e) => toast.error(errMsg(e)),
   });
@@ -153,7 +153,7 @@ export function TripsPanel({ trips }: { trips: TripAdmin[] }) {
                     {t.status === "deferida" && <DropdownMenuItem onClick={() => resend.mutate(t.id)} data-testid={`admin-trip-resend-guide-${t.protocolo}`}>{t.motorista_necessario ? "Enviar guia por e-mail ao motorista" : "Enviar guia por e-mail ao solicitante"}</DropdownMenuItem>}
                     {t.status === "deferida" && <DropdownMenuItem onClick={() => setStatus.mutate({ id: t.id, status: "concluida" })} data-testid={`admin-trip-conclude-${t.protocolo}`}>Marcar como concluída</DropdownMenuItem>}
                     {t.status === "deferida" && <DropdownMenuItem onClick={() => setStatus.mutate({ id: t.id, status: "cancelada" })} data-testid={`admin-trip-cancel-${t.protocolo}`}>Cancelar viagem</DropdownMenuItem>}
-                    {t.status !== "pendente" && t.status !== "deferida" && <DropdownMenuItem onClick={() => open(t, "deferir")} data-testid={`admin-trip-reopen-${t.protocolo}`}>Deferir</DropdownMenuItem>}
+                    {t.status === "indeferida" && <DropdownMenuItem onClick={() => open(t, "deferir")} data-testid={`admin-trip-reopen-${t.protocolo}`}>Deferir</DropdownMenuItem>}
                     <DropdownMenuItem variant="destructive" data-testid={`admin-trip-delete-${t.protocolo}`}
                       onClick={() => { if (window.confirm(`Excluir a solicitação ${t.protocolo}?`)) remove.mutate(t.id); }}>
                       Excluir
@@ -194,25 +194,19 @@ export function TripsPanel({ trips }: { trips: TripAdmin[] }) {
                       </SelectContent>
                     </Select>
                   </div>
-                  {target.trip.motorista_necessario ? (
-                    <div className="space-y-1.5">
-                      <Label>Motorista *</Label>
-                      <Select value={driverId} onValueChange={(v: string) => setDriverId(v)}>
-                        <SelectTrigger className="w-full" data-testid="admin-decision-driver-select">
-                          <SelectValue>{(v) => (v && dMap[v as string] ? dMap[v as string].nome : <span className="text-slate-400">Selecione o motorista</span>)}</SelectValue>
-                        </SelectTrigger>
-                        <SelectContent>
-                          {(drivers.data ?? []).filter((d) => d.ativo).map((d) => (
-                            <SelectItem key={d.id} value={d.id} data-testid={`admin-decision-driver-option-${d.id}`}>{d.nome}</SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
-                  ) : (
-                    <p className="rounded-lg bg-blue-50 p-3 text-sm text-blue-900" data-testid="admin-decision-external-driver">
-                      Condutor credenciado informado pelo solicitante: <b>{target.trip.condutor_nome}</b>. O deferimento não exige selecionar motorista da frota.
-                    </p>
-                  )}
+                  <div className="space-y-1.5">
+                    <Label>Motorista *</Label>
+                    <Select value={driverId} onValueChange={(v: string) => setDriverId(v)}>
+                      <SelectTrigger className="w-full" data-testid="admin-decision-driver-select">
+                        <SelectValue>{(v) => (v && dMap[v as string] ? dMap[v as string].nome : <span className="text-slate-400">Selecione o motorista</span>)}</SelectValue>
+                      </SelectTrigger>
+                      <SelectContent>
+                        {(drivers.data ?? []).filter((d) => d.ativo).map((d) => (
+                          <SelectItem key={d.id} value={d.id} data-testid={`admin-decision-driver-option-${d.id}`}>{d.nome}</SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
                 </>
               )}
               <div className="space-y-1.5">

@@ -31,7 +31,7 @@ npm install
 npm run dev
 ```
 
-O Vite encaminha as chamadas `/api` ao backend local. MongoDB deve estar disponível conforme `MONGO_URL` e `DB_NAME`.
+O Vite encaminha as chamadas `/api` ao backend local. MongoDB deve estar disponível conforme `MONGO_URL` e `DB_NAME`. Como a reserva de vagas usa transações, o MongoDB precisa operar como replica set ou cluster fragmentado (por exemplo, MongoDB Atlas); uma instância standalone não oferece transações.
 
 ## Variáveis de ambiente
 

@@ -6,7 +6,8 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from lib.auth import require_admin
 from lib.db import db
 from lib.fleet import (cancel_trip_caronas, clean, destino_label, notify_carona_decision, notify_trip_cancelled_to_riders,
-                       notify_trip_decision, reserve_unobserved_caronas, seats_left,
+                       decide_carona_atomically, notify_trip_decision, reserve_unobserved_caronas, seats_left,
+                       transition_trip_atomically, update_trip_decision_atomically,
                        send_driver_guide, send_sector_guide)
 from models.fleet import (CaronaAdmin, CaronaBrief, CaronaDecision, Diretoria, DiretoriaIn, Driver,
                           DriverGuide, DriverIn, GuideCarona, Trip, TripAdmin, TripDecision,
@@ -46,21 +47,44 @@ async def decide_trip(trip_id: str, body: TripDecision, bg: BackgroundTasks):
     upd: dict = {"admin_obs": body.obs.strip(), "decided_at": datetime.now(timezone.utc)}
     vehicle = driver = None
     if body.acao == "deferir":
-        motorista_necessario = trip.get("motorista_necessario", True)
-        if not body.vehicle_id or (motorista_necessario and not body.driver_id):
-            raise HTTPException(status_code=400, detail="Selecione o veículo e o motorista necessário para deferir")
+        if not body.vehicle_id or not body.driver_id:
+            raise HTTPException(
+                status_code=400,
+                detail="Selecione o veículo e o motorista para deferir",
+            )
         vehicle = await db.vehicles.find_one({"id": body.vehicle_id}, {"_id": 0})
-        driver = await db.drivers.find_one({"id": body.driver_id}, {"_id": 0}) if motorista_necessario else None
-        if not vehicle or (motorista_necessario and not driver):
+        driver = await db.drivers.find_one({"id": body.driver_id}, {"_id": 0})
+        if not vehicle or not driver:
             raise HTTPException(status_code=404, detail="Veículo ou motorista não encontrado")
         if vehicle["vagas"] - 1 < trip.get("passageiros", 1):
             raise HTTPException(status_code=400, detail="O veículo não comporta o número de passageiros")
-        upd.update(status="deferida", vehicle_id=body.vehicle_id,
-                   driver_id=body.driver_id if motorista_necessario else None, alerta_enviado=False)
+        upd.update(
+            status="deferida",
+            vehicle_id=body.vehicle_id,
+            driver_id=body.driver_id,
+            alerta_enviado=False,
+        )
     else:
         upd.update(status="indeferida")
-    await db.trips.update_one({"id": trip_id}, {"$set": upd})
-    trip.update(upd)
+    result, updated_trip = await update_trip_decision_atomically(trip_id, upd)
+    if result == "missing_trip" or not updated_trip:
+        raise HTTPException(status_code=404, detail="Solicitação não encontrada")
+    if result == "missing_vehicle":
+        raise HTTPException(status_code=404, detail="Veículo não encontrado")
+    if result == "missing_driver":
+        raise HTTPException(status_code=404, detail="Motorista não encontrado")
+    if result == "driver_required":
+        raise HTTPException(
+            status_code=400,
+            detail="Selecione um motorista da frota para deferir a viagem",
+        )
+    if result == "passenger_capacity_exceeded":
+        raise HTTPException(status_code=400, detail="O veículo não comporta o número de passageiros")
+    if result == "capacity_exceeded":
+        raise HTTPException(status_code=409, detail="A capacidade do veículo não comporta as caronas já deferidas")
+    if result == "invalid_transition":
+        raise HTTPException(status_code=409, detail=f"Não é permitido alterar a viagem de {trip['status']} para {upd['status']}")
+    trip = updated_trip
     bg.add_task(notify_trip_decision, dict(trip), vehicle, driver)
     if body.acao == "deferir":
         reserved_caronas = await reserve_unobserved_caronas(trip)
@@ -96,12 +120,14 @@ async def update_trip_status(trip_id: str, body: TripStatusUpdate, bg: Backgroun
     trip = await db.trips.find_one({"id": trip_id}, {"_id": 0})
     if not trip:
         raise HTTPException(status_code=404, detail="Solicitação não encontrada")
-    await db.trips.update_one({"id": trip_id}, {"$set": {"status": body.status}})
-    prev = trip["status"]
-    trip["status"] = body.status
-    if body.status == "cancelada" and prev in ("pendente", "deferida"):
-        bg.add_task(notify_trip_cancelled_to_riders, dict(trip), await cancel_trip_caronas(trip))
-    return await _trip_admin(trip)
+    result, updated_trip = await transition_trip_atomically(trip_id, body.status)
+    if result == "missing_trip" or not updated_trip:
+        raise HTTPException(status_code=404, detail="Solicitação não encontrada")
+    if result == "invalid_transition":
+        raise HTTPException(status_code=409, detail=f"Não é permitido alterar a viagem de {updated_trip['status']} para {body.status}")
+    if body.status == "cancelada" and trip["status"] in ("pendente", "deferida", "indeferida"):
+        bg.add_task(notify_trip_cancelled_to_riders, dict(updated_trip), await cancel_trip_caronas(updated_trip))
+    return await _trip_admin(updated_trip)
 
 
 @router.delete("/trips/{trip_id}")
@@ -170,14 +196,18 @@ async def decide_carona(carona_id: str, body: CaronaDecision, bg: BackgroundTask
     if not trip:
         raise HTTPException(status_code=404, detail="Viagem não encontrada")
     status = "deferida" if body.acao == "deferir" else "indeferida"
-    if status == "deferida" and trip["status"] != "deferida":
-        raise HTTPException(status_code=409, detail="Defira a viagem (com veículo e motorista) antes de deferir caronas")
-    if status == "deferida" and c["status"] != "deferida" and (await seats_left(trip) or 0) <= 0:
-        raise HTTPException(status_code=409, detail="Não há vagas disponíveis nesta viagem")
     prev = c["status"]
     upd = {"status": status, "admin_obs": body.obs.strip(), "decided_at": datetime.now(timezone.utc)}
-    await db.caronas.update_one({"id": carona_id}, {"$set": upd})
-    c.update(upd)
+    result, updated_carona, updated_trip = await decide_carona_atomically(carona_id, upd)
+    if result == "missing_carona":
+        raise HTTPException(status_code=404, detail="Pedido de carona não encontrado")
+    if result == "missing_trip":
+        raise HTTPException(status_code=404, detail="Viagem não encontrada")
+    if result == "trip_not_deferida":
+        raise HTTPException(status_code=409, detail="Defira a viagem (com veículo e motorista) antes de deferir caronas")
+    if result == "no_seats":
+        raise HTTPException(status_code=409, detail="Não há vagas disponíveis nesta viagem")
+    c, trip = updated_carona, updated_trip
     clean(c)
     bg.add_task(notify_carona_decision, dict(c), trip)
     if status == "deferida" or prev == "deferida":

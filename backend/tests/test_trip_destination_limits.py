@@ -283,7 +283,11 @@ async def test_approved_carona_schedules_sector_guide_and_updated_driver_guide(m
             return trip
 
     monkeypatch.setattr(admin, "db", SimpleNamespace(caronas=Caronas(), trips=Trips()))
-    monkeypatch.setattr(admin, "seats_left", AsyncMock(return_value=2))
+    monkeypatch.setattr(admin, "decide_carona_atomically", AsyncMock(return_value=(
+        "updated",
+        {**carona, "status": "deferida", "admin_obs": "", "decided_at": None},
+        trip,
+    )))
     monkeypatch.setattr(admin, "_carona_admin", AsyncMock(return_value={"ok": True}))
 
     bg = BackgroundTasks()

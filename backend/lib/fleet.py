@@ -10,12 +10,19 @@ from zoneinfo import ZoneInfo
 from pymongo import ReturnDocument
 
 from lib.dates import today_iso
-from lib.db import db
+from lib.db import client, db
 from lib.emailer import EMAIL_FROM_NAME, fmt_date, render, send_email
 
 ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "")
 TZ = ZoneInfo(os.environ.get("APP_TZ", "America/Sao_Paulo"))
 CANCEL_HOUR = 16  # cancelamento até 16h do dia anterior à saída
+TRIP_TRANSITIONS = {
+    "pendente": {"deferida", "indeferida", "cancelada"},
+    "indeferida": {"deferida", "cancelada"},
+    "deferida": {"deferida", "indeferida", "concluida", "cancelada"},
+    "concluida": set(),
+    "cancelada": set(),
+}
 
 
 def clean(doc: dict | None) -> dict | None:
@@ -38,7 +45,7 @@ async def next_protocol(prefix: str) -> str:
     return f"{key}-{res['seq']:04d}"
 
 
-# ---------- Datas ----------
+# Datas
 def departure_dt(trip: dict) -> datetime:
     d = datetime.strptime(f"{trip['data_saida']} {trip['hora_saida']}", "%Y-%m-%d %H:%M")
     return d.replace(tzinfo=TZ)
@@ -53,19 +60,199 @@ def can_cancel(trip: dict) -> bool:
     return datetime.now(TZ) <= cancel_deadline(trip)
 
 
-# ---------- Vagas ----------
+# Vagas
 async def approved_caronas(trip_id: str) -> int:
-    return await db.caronas.count_documents({"trip_id": trip_id, "status": "deferida"})
+    return await db.caronas.count_documents(
+        {"trip_id": trip_id, "status": "deferida"}
+    )
 
 
-async def seats_left(trip: dict, vehicle: dict | None = None) -> int | None:
+async def seats_left(
+    trip: dict, vehicle: dict | None = None, session=None
+) -> int | None:
     if not trip.get("vehicle_id"):
         return None
-    vehicle = vehicle or await db.vehicles.find_one({"id": trip["vehicle_id"]})
+    session_args = {"session": session} if session is not None else {}
+    vehicle = vehicle or await db.vehicles.find_one(
+        {"id": trip["vehicle_id"]}, **session_args
+    )
     if not vehicle:
         return None
-    left = vehicle["vagas"] - 1 - trip.get("passageiros", 1) - await approved_caronas(trip["id"])
+    approved = (
+        await approved_caronas(trip["id"])
+        if session is None
+        else await db.caronas.count_documents(
+            {"trip_id": trip["id"], "status": "deferida"}, session=session
+        )
+    )
+    left = vehicle["vagas"] - 1 - trip.get("passageiros", 1) - approved
     return max(left, 0)
+
+
+async def create_carona_atomically(
+    carona: dict,
+) -> tuple[str, dict | None, dict | None]:
+    """Reserve carona seats within a serialized trip transaction."""
+
+    async def create(session):
+        locked = await db.trips.update_one(
+            {
+                "id": carona["trip_id"],
+                "status": {"$in": ["pendente", "deferida"]},
+            },
+            {"$inc": {"_carona_revision": 1}},
+            session=session,
+        )
+        if not locked.matched_count:
+            return "trip_unavailable", None, None
+
+        trip = await db.trips.find_one(
+            {"id": carona["trip_id"]}, {"_id": 0}, session=session
+        )
+        duplicate = await db.caronas.find_one(
+            {
+                "trip_id": carona["trip_id"],
+                "email": carona["email"],
+                "status": {"$in": ["pendente", "deferida"]},
+            },
+            {"_id": 0},
+            session=session,
+        )
+        if duplicate:
+            return "duplicate", None, None
+
+        if (
+            trip["status"] == "deferida"
+            and (await seats_left(trip, session=session) or 0) <= 0
+        ):
+            return "no_seats", None, None
+
+        auto_reserved = (
+            trip["status"] == "deferida"
+            and not carona.get("motivo", "").strip()
+        )
+        saved = dict(carona)
+        saved["status"] = "deferida" if auto_reserved else "pendente"
+        saved["decided_at"] = (
+            datetime.now(timezone.utc) if auto_reserved else None
+        )
+        await db.caronas.insert_one(saved, session=session)
+        return "created", saved, trip
+
+    async with await client.start_session() as session:
+        return await session.with_transaction(create)
+
+
+async def decide_carona_atomically(
+    carona_id: str, update: dict, only_if_pending: bool = False
+) -> tuple[str, dict | None, dict | None]:
+    """Check capacity and update carona status under the trip lock."""
+
+    async def decide(session):
+        carona = await db.caronas.find_one(
+            {"id": carona_id}, {"_id": 0}, session=session
+        )
+        if not carona:
+            return "missing_carona", None, None
+        locked = await db.trips.update_one(
+            {"id": carona["trip_id"]},
+            {"$inc": {"_carona_revision": 1}},
+            session=session,
+        )
+        if not locked.matched_count:
+            return "missing_trip", None, None
+
+        trip = await db.trips.find_one(
+            {"id": carona["trip_id"]}, {"_id": 0}, session=session
+        )
+        carona = await db.caronas.find_one(
+            {"id": carona_id}, {"_id": 0}, session=session
+        )
+        if only_if_pending and carona["status"] != "pendente":
+            return "not_pending", None, None
+        if update["status"] == "deferida":
+            if trip["status"] != "deferida":
+                return "trip_not_deferida", None, None
+            if (
+                carona["status"] != "deferida"
+                and (await seats_left(trip, session=session) or 0) <= 0
+            ):
+                return "no_seats", None, None
+
+        await db.caronas.update_one(
+            {"id": carona_id, "status": carona["status"]},
+            {"$set": update},
+            session=session,
+        )
+        carona.update(update)
+        return "updated", carona, trip
+
+    async with await client.start_session() as session:
+        return await session.with_transaction(decide)
+
+
+async def transition_trip_atomically(
+    trip_id: str, target_status: str, update: dict | None = None
+) -> tuple[str, dict | None]:
+    """Validate and apply a trip transition alongside allocation checks."""
+
+    changes = dict(update or {})
+    changes["status"] = target_status
+
+    async def decide(session):
+        locked = await db.trips.update_one(
+            {"id": trip_id},
+            {"$inc": {"_carona_revision": 1}},
+            session=session,
+        )
+        if not locked.matched_count:
+            return "missing_trip", None
+
+        trip = await db.trips.find_one(
+            {"id": trip_id}, {"_id": 0}, session=session
+        )
+        if target_status not in TRIP_TRANSITIONS.get(trip["status"], set()):
+            return "invalid_transition", trip
+        if target_status == "deferida":
+            vehicle_id = changes.get("vehicle_id", trip.get("vehicle_id"))
+            driver_id = changes.get("driver_id", trip.get("driver_id"))
+            if not vehicle_id:
+                return "missing_vehicle", None
+            vehicle = await db.vehicles.find_one(
+                {"id": vehicle_id}, session=session
+            )
+            if not vehicle:
+                return "missing_vehicle", None
+            if not driver_id:
+                return "driver_required", None
+            driver = await db.drivers.find_one(
+                {"id": driver_id}, session=session
+            )
+            if not driver:
+                return "missing_driver", None
+            if vehicle["vagas"] - 1 < trip.get("passageiros", 1):
+                return "passenger_capacity_exceeded", None
+            approved = await db.caronas.count_documents(
+                {"trip_id": trip_id, "status": "deferida"}, session=session
+            )
+            capacity = vehicle["vagas"] - 1 - trip.get("passageiros", 1)
+            if capacity < approved:
+                return "capacity_exceeded", None
+
+        await db.trips.update_one(
+            {"id": trip_id}, {"$set": changes}, session=session
+        )
+        trip.update(changes)
+        return "updated", trip
+
+    async with await client.start_session() as session:
+        return await session.with_transaction(decide)
+
+
+async def update_trip_decision_atomically(
+    trip_id: str, update: dict
+) -> tuple[str, dict | None]:
+    return await transition_trip_atomically(trip_id, update["status"], update)
 
 
 async def reserve_unobserved_caronas(trip: dict) -> list[dict]:
@@ -79,16 +266,15 @@ async def reserve_unobserved_caronas(trip: dict) -> list[dict]:
     for carona in pending:
         if str(carona.get("motivo") or "").strip():
             continue
-        if (await seats_left(trip) or 0) <= 0:
-            break
-        decided_at = datetime.now(timezone.utc)
-        result = await db.caronas.update_one(
-            {"id": carona["id"], "status": "pendente"},
-            {"$set": {"status": "deferida", "decided_at": decided_at}},
+        status, saved, _ = await decide_carona_atomically(
+            carona["id"],
+            {"status": "deferida", "decided_at": datetime.now(timezone.utc)},
+            only_if_pending=True,
         )
-        if result.modified_count:
-            carona.update(status="deferida", decided_at=decided_at)
-            reserved.append(clean(carona))
+        if status == "no_seats":
+            break
+        if status == "updated" and saved:
+            reserved.append(clean(saved))
     return reserved
 
 

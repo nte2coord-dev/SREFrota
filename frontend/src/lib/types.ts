@@ -30,6 +30,7 @@ export interface DriverTrip {
 }
 
 export type TripStatus = "pendente" | "deferida" | "indeferida" | "concluida" | "cancelada";
+export type DirectTripStatus = Extract<TripStatus, "concluida" | "cancelada">;
 export type CaronaStatus = "pendente" | "deferida" | "indeferida" | "cancelada";
 export type Tipo = "Emergencial" | "Rotina";
 export type Roteiro = "Ida e volta" | "Somente ida" | "Somente volta";
